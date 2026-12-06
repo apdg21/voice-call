@@ -67,6 +67,25 @@ if (!allowedOrigins.length) {
 
 console.log('🚀 Starting Walkie-Talkie Server...');
 
+// ── Web Push (VAPID) ────────────────────────────────────────────────────────
+// Optional: without keys the server still runs, it just cannot alert devices.
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:noreply@example.com';
+
+let webpush = null;
+if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+  try {
+    webpush = require('web-push');
+    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    console.log('🔔 Web Push enabled');
+  } catch (e) {
+    console.error('❌ Web Push setup failed:', e.message);
+  }
+} else {
+  console.warn('⚠️ VAPID keys not set — background push alerts are disabled.');
+}
+
 const googleAuthClient = new OAuth2Client(GOOGLE_OAUTH_CLIENT_ID);
 
 // Verify a Google ID token (the credential returned by Google Sign-In).
@@ -220,6 +239,135 @@ const sheetHelper = {
       }
       return false;
     } catch (e) { console.error(`Error updating ${sheetName}:`, e.message); return false; }
+  }
+};
+
+// ── Push subscriptions ──────────────────────────────────────────────────────
+// One row per device endpoint; a device that signs into a different account
+// moves to that account (the endpoint is unique per browser install).
+
+let pushSheetPromise = null;
+const ensurePushSheet = () => {
+  if (!sheets || !SPREADSHEET_ID) return Promise.reject(new Error('Sheets not configured'));
+  if (!pushSheetPromise) {
+    pushSheetPromise = (async () => {
+      const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID });
+      const exists = (meta.data.sheets || []).some(
+        (s) => s.properties?.title === 'PushSubscriptions'
+      );
+      if (!exists) {
+        await sheets.spreadsheets.batchUpdate({
+          spreadsheetId: SPREADSHEET_ID,
+          resource: { requests: [{ addSheet: { properties: { title: 'PushSubscriptions' } } }] },
+        });
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: SPREADSHEET_ID,
+          range: 'PushSubscriptions!A1',
+          valueInputOption: 'RAW',
+          resource: { values: [['endpoint', 'userId', 'p256dh', 'auth', 'createdAt']] },
+        });
+        console.log('✅ Created PushSubscriptions sheet');
+      }
+      return true;
+    })().catch((e) => {
+      pushSheetPromise = null;
+      throw e;
+    });
+  }
+  return pushSheetPromise;
+};
+
+const normalizePushSubscription = (raw) => {
+  if (!raw || typeof raw !== 'object') return null;
+  const endpoint = String(raw.endpoint || '');
+  const p256dh = String(raw.keys?.p256dh || '');
+  const auth = String(raw.keys?.auth || '');
+  if (!/^https:\/\//.test(endpoint) || endpoint.length > 1200) return null;
+  if (!p256dh || p256dh.length > 300 || !auth || auth.length > 100) return null;
+  return { endpoint, p256dh, auth };
+};
+
+const savePushSubscription = async (userId, sub) => {
+  await ensurePushSheet();
+  const existing = await sheetHelper.find('PushSubscriptions', { endpoint: sub.endpoint });
+  if (existing) {
+    // Same device, possibly a different signed-in user.
+    await sheetHelper.updateRow(
+      'PushSubscriptions',
+      { endpoint: sub.endpoint },
+      { userId, p256dh: sub.p256dh, auth: sub.auth }
+    );
+  } else {
+    const ok = await sheetHelper.append('PushSubscriptions', [
+      sub.endpoint, userId, sub.p256dh, sub.auth, new Date().toISOString(),
+    ]);
+    if (!ok) throw new Error('Could not store push subscription');
+  }
+  return true;
+};
+
+// Deletes rows matching the given endpoint and/or user.
+const deletePushRows = async ({ userId, endpoint }) => {
+  if (!sheets || !SPREADSHEET_ID) throw new Error('Sheets not configured');
+  const response = await sheets.spreadsheets.values.get({
+    spreadsheetId: SPREADSHEET_ID,
+    range: 'PushSubscriptions',
+  });
+  const rows = response.data.values || [];
+  if (rows.length < 2) return false;
+
+  const headers = rows[0];
+  const epIdx = headers.indexOf('endpoint');
+  const uidIdx = headers.indexOf('userId');
+  if (epIdx === -1 || uidIdx === -1) return false;
+
+  const targets = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (endpoint && row[epIdx] !== endpoint) continue;
+    if (userId && row[uidIdx] !== userId) continue;
+    targets.push(i + 1); // 1-indexed sheet row
+  }
+  if (!targets.length) return false;
+
+  const sheetId = await getSheetId('PushSubscriptions');
+  const requests = targets
+    .sort((a, b) => b - a)
+    .map((rowNum) => ({
+      deleteDimension: {
+        range: { sheetId, dimension: 'ROWS', startIndex: rowNum - 1, endIndex: rowNum },
+      },
+    }));
+  await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, resource: { requests } });
+  return true;
+};
+
+const sendPushToUser = async (userId, payload) => {
+  if (!webpush) return;
+  try {
+    await ensurePushSheet();
+    const subs = await sheetHelper.findAll('PushSubscriptions', { userId });
+    if (!subs.length) return;
+
+    const body = JSON.stringify({ type: 'voice-message', ...payload });
+    await Promise.all(subs.map(async (s) => {
+      try {
+        await webpush.sendNotification(
+          { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
+          body,
+          { TTL: 3600, urgency: 'high' }
+        );
+      } catch (err) {
+        // Device is gone (uninstalled / permission revoked): drop the row.
+        if (err.statusCode === 404 || err.statusCode === 410) {
+          deletePushRows({ endpoint: s.endpoint }).catch(() => {});
+        } else {
+          console.error('Push send failed:', err.statusCode || err.message);
+        }
+      }
+    }));
+  } catch (e) {
+    console.error('Push dispatch error:', e.message);
   }
 };
 
@@ -432,6 +580,16 @@ io.on('connection', (socket) => {
       console.log(`✅ Audio forwarded to ${resolvedTo}`);
     } else {
       console.log(`📭 ${resolvedTo} offline — message queued`);
+      // The recipient has no live socket, so alert their devices.
+      if (allSaved) {
+        sendPushToUser(resolvedTo, {
+          fromId,
+          fromName,
+          fromEmail: user.email || '',
+          messageId,
+          timestamp: new Date().toISOString(),
+        });
+      }
     }
   });
 
@@ -713,6 +871,7 @@ app.post('/api/init', async (req, res) => {
     await initSheet('Users',    ['googleId','name','email','imageUrl','createdAt']);
     await initSheet('Contacts', ['userId','contactId','contactName','email','contactImageUrl','createdAt']);
     await initSheet('Messages', ['id','fromId','fromName','toId','chunk','totalChunks','audioData','timestamp','delivered']);
+    await ensurePushSheet();
 
     res.json({ success: true, message: 'Sheets initialized' });
   } catch (e) {
@@ -742,6 +901,42 @@ app.get('/api/online', requireAuth, async (req, res) => {
     res.json({ onlineUsers, onlineEmails });
   } catch (e) {
     res.status(500).json({ message: e.message });
+  }
+});
+
+// ── Web Push subscriptions ──────────────────────────────────────────────────
+
+// The VAPID public key is not a secret; the client needs it to subscribe.
+app.get('/api/push/public-key', (req, res) => {
+  res.json({ enabled: !!webpush, publicKey: VAPID_PUBLIC_KEY });
+});
+
+app.post('/api/push/subscribe', requireAuth, async (req, res) => {
+  if (!webpush) {
+    return res.status(503).json({ message: 'Push alerts are not configured on the server' });
+  }
+  const sub = normalizePushSubscription(req.body?.subscription);
+  if (!sub) return res.status(400).json({ message: 'Invalid push subscription' });
+
+  try {
+    await savePushSubscription(req.user.sub, sub);
+    res.json({ success: true });
+  } catch (e) {
+    console.error('Error saving push subscription:', e.message);
+    res.status(500).json({ message: 'Could not save push subscription' });
+  }
+});
+
+app.delete('/api/push/subscribe', requireAuth, async (req, res) => {
+  const endpoint = String(req.body?.endpoint || '');
+  if (!endpoint) return res.status(400).json({ message: 'Missing endpoint' });
+
+  try {
+    await deletePushRows({ userId: req.user.sub, endpoint });
+    res.json({ success: true });
+  } catch (e) {
+    console.error('Error deleting push subscription:', e.message);
+    res.status(500).json({ message: 'Could not remove push subscription' });
   }
 });
 
