@@ -1,18 +1,58 @@
 require('dotenv').config();
 const express = require('express');
 const { google } = require('googleapis');
+const { OAuth2Client } = require('google-auth-library');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const http = require('http');
 const socketIo = require('socket.io');
+const jwt = require('jsonwebtoken');
+
+// ── Auth configuration ──────────────────────────────────────────────────────
+const JWT_SECRET = process.env.JWT_SECRET;
+const GOOGLE_OAUTH_CLIENT_ID =
+  process.env.GOOGLE_OAUTH_CLIENT_ID || process.env.REACT_APP_GOOGLE_CLIENT_ID;
+const SESSION_TTL = process.env.SESSION_TTL || '7d';
+const JWT_ISSUER = 'walkie-talkie';
+const JWT_AUDIENCE = 'walkie-talkie-web';
+
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  console.error('❌ JWT_SECRET must be set to a random string of at least 32 characters.');
+  process.exit(1);
+}
+if (!GOOGLE_OAUTH_CLIENT_ID) {
+  console.error('❌ GOOGLE_OAUTH_CLIENT_ID is required to verify Google sign-ins.');
+  process.exit(1);
+}
+
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+const corsOptions = {
+  origin(origin, callback) {
+    // Allow server-to-server calls (no Origin) and allow-listed browsers.
+    if (!allowedOrigins.length || !origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  credentials: false,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Init-Secret'],
+};
 
 const app = express();
 const server = http.createServer(app);
 const io = socketIo(server, {
-  cors: { origin: "*", methods: ["GET", "POST"] }
+  cors: {
+    origin: allowedOrigins.length ? allowedOrigins : '*',
+    methods: ['GET', 'POST'],
+  },
 });
 
-app.use(cors({ origin: "*", credentials: true, methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"] }));
+app.use(cors(corsOptions));
 app.use(bodyParser.json({ limit: '10mb' }));
 app.use((req, res, next) => {
   res.header('Cross-Origin-Opener-Policy', 'unsafe-none');
@@ -21,7 +61,72 @@ app.use((req, res, next) => {
   next();
 });
 
+if (!allowedOrigins.length) {
+  console.warn('⚠️ ALLOWED_ORIGINS is not set — CORS accepts any origin. Set it in production.');
+}
+
 console.log('🚀 Starting Walkie-Talkie Server...');
+
+const googleAuthClient = new OAuth2Client(GOOGLE_OAUTH_CLIENT_ID);
+
+// Verify a Google ID token (the credential returned by Google Sign-In).
+const verifyGoogleCredential = async (credential) => {
+  const ticket = await googleAuthClient.verifyIdToken({
+    idToken: credential,
+    audience: GOOGLE_OAUTH_CLIENT_ID,
+  });
+  const payload = ticket.getPayload();
+  if (!payload || !payload.sub || !payload.email) {
+    throw new Error('Google token is missing identity fields');
+  }
+  if (payload.email_verified === false) {
+    throw new Error('Google account email is not verified');
+  }
+  return {
+    googleId: payload.sub,
+    name: payload.name || payload.email.split('@')[0],
+    email: payload.email,
+    imageUrl: payload.picture || '',
+  };
+};
+
+const issueSessionToken = (user) =>
+  jwt.sign(
+    { sub: user.googleId, email: user.email, name: user.name, picture: user.imageUrl },
+    JWT_SECRET,
+    { expiresIn: SESSION_TTL, issuer: JWT_ISSUER, audience: JWT_AUDIENCE }
+  );
+
+const verifySessionToken = (token) =>
+  jwt.verify(token, JWT_SECRET, { issuer: JWT_ISSUER, audience: JWT_AUDIENCE });
+
+const requireAuth = (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const [scheme, token] = header.split(' ');
+  if (scheme !== 'Bearer' || !token) {
+    return res.status(401).json({ message: 'Authentication required' });
+  }
+  try {
+    const payload = verifySessionToken(token);
+    req.user = {
+      sub: payload.sub,
+      email: payload.email,
+      name: payload.name,
+      picture: payload.picture,
+    };
+    return next();
+  } catch {
+    return res.status(401).json({ message: 'Session expired or invalid' });
+  }
+};
+
+const requireSelf = (req, res, userId) => {
+  if (!userId || userId !== req.user.sub) {
+    res.status(403).json({ message: 'You can only access your own data' });
+    return false;
+  }
+  return true;
+};
 
 // Google Sheets Configuration
 const configureSheets = () => {
@@ -118,30 +223,98 @@ const sheetHelper = {
   }
 };
 
+// ── User & contact helpers ──────────────────────────────────────────────────
+const contactCache = new Map();
+const CONTACT_CACHE_TTL_MS = 15000;
+
+const getContactRows = async (userId) => {
+  const now = Date.now();
+  const cached = contactCache.get(userId);
+  if (cached && cached.expires > now) return cached.rows;
+  const rows = await sheetHelper.findAll('Contacts', { userId });
+  contactCache.set(userId, { rows, expires: now + CONTACT_CACHE_TTL_MS });
+  return rows;
+};
+
+const invalidateContacts = (userId) => {
+  if (userId) contactCache.delete(userId);
+  else contactCache.clear();
+};
+
+const findUserByEmail = async (email) => {
+  const target = String(email || '').trim().toLowerCase();
+  if (!target) return null;
+  const users = await sheetHelper.getAll('Users');
+  return users.find((u) => String(u.email || '').toLowerCase() === target) || null;
+};
+
+const upsertUser = async ({ googleId, name, email, imageUrl }) => {
+  let user = await sheetHelper.find('Users', { googleId });
+
+  if (!user) {
+    await sheetHelper.append('Users', [googleId, name, email, imageUrl, new Date().toISOString()]);
+    console.log(`✅ New user: ${name}`);
+
+    // Contacts added by email before this user registered hold a temp contactId.
+    try {
+      const allContacts = await sheetHelper.getAll('Contacts');
+      const tempRows = allContacts.filter((c) => c.email === email && c.contactId !== googleId);
+      for (const c of tempRows) {
+        await sheetHelper.updateRow(
+          'Contacts',
+          { userId: c.userId, contactId: c.contactId },
+          { contactId: googleId }
+        );
+        console.log(`🔗 Resolved temp contact ${c.contactId} -> ${googleId} for user ${c.userId}`);
+      }
+      invalidateContacts();
+    } catch (e) {
+      console.error('Error resolving temp contacts:', e.message);
+    }
+  }
+
+  return {
+    googleId,
+    name: user?.name || name,
+    email: user?.email || email,
+    imageUrl: user?.imageUrl || imageUrl,
+  };
+};
+
 // In-memory connected clients: googleId -> { socketId, email }
 const clients = new Map();
-// Email lookup: email -> googleId (populated on /api/users)
+// Email lookup: lowercase email -> googleId
 const emailToGoogleId = new Map();
 
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  if (!token || typeof token !== 'string') return next(new Error('unauthorized'));
+  try {
+    const payload = verifySessionToken(token);
+    socket.user = {
+      sub: payload.sub,
+      email: payload.email,
+      name: payload.name,
+      picture: payload.picture,
+    };
+    return next();
+  } catch {
+    return next(new Error('unauthorized'));
+  }
+});
+
 io.on('connection', (socket) => {
-  console.log('🔌 Client connected:', socket.id);
+  const user = socket.user;
+  socket.userId = user.sub;
+  clients.set(user.sub, { socketId: socket.id, email: user.email });
+  if (user.email) emailToGoogleId.set(user.email.toLowerCase(), user.sub);
+  console.log(`🔌 ${user.sub} connected (${user.email || 'no email'})`);
 
-  socket.on('auth', async (data) => {
-    // Accept both old format (just userId string) and new format ({ userId, email })
-    const userId = typeof data === 'string' ? data : data.userId;
-    const email  = typeof data === 'string' ? null  : data.email;
-
-    console.log(`✅ User authenticated: ${userId} (${email || 'no email'})`);
-    clients.set(userId, { socketId: socket.id, email });
-    if (email) emailToGoogleId.set(email, userId);
-    socket.userId = userId;
-
-    // Deliver any queued (missed) messages
+  // Deliver any queued (missed) messages
+  (async () => {
     try {
-      // Deliver any queued (missed) messages - reassemble chunks first
-      const pending = await sheetHelper.findAll('Messages', { toId: userId, delivered: 'false' });
+      const pending = await sheetHelper.findAll('Messages', { toId: user.sub, delivered: 'false' });
       if (pending.length > 0) {
-        // Group by message id and reassemble
         const msgMap = {};
         for (const row of pending) {
           if (!msgMap[row.id]) {
@@ -156,7 +329,7 @@ io.on('connection', (socket) => {
         }
 
         const assembled = Object.values(msgMap);
-        console.log(`📬 Delivering ${assembled.length} queued messages to ${userId}`);
+        console.log(`📬 Delivering ${assembled.length} queued messages to ${user.sub}`);
 
         for (const msg of assembled) {
           const audioData = Array.from(
@@ -171,33 +344,49 @@ io.on('connection', (socket) => {
             timestamp: msg.timestamp,
             messageId: msg.id
           });
-          // Mark all chunks of this message as delivered
+          // Mark the first chunk as delivered
           await sheetHelper.updateRow('Messages', { id: msg.id, chunk: '1' }, { delivered: 'true' });
         }
       }
     } catch (e) {
       console.error('Error delivering queued messages:', e.message);
     }
-  });
+  })();
 
   socket.on('audio', async (data) => {
-    console.log(`🎤 Audio received from ${data.from} to ${data.to}`);
-    console.log(`   fromName: ${data.fromName}, data length: ${data.data ? data.data.length : 'NULL'}, transcript: ${JSON.stringify(data.transcript)}, keys: ${Object.keys(data).join(',')}`);
-
-    if (!data.data || data.data.length < 10) {
+    if (!data || typeof data.data !== 'string' || data.data.length < 10) {
       console.error('❌ Received empty or invalid audio data — not saving');
       return;
     }
 
-    // Resolve recipient: might be a real googleId or a temp email-based ID
-    let resolvedTo = data.to;
+    // Sender identity always comes from the verified socket session.
+    const fromId = user.sub;
+    const fromName = user.name || (user.email ? user.email.split('@')[0] : '');
+
+    // Resolve recipient: a real googleId or a temp email-based ID.
+    let resolvedTo = typeof data.to === 'string' ? data.to : '';
     if (!clients.has(resolvedTo)) {
-      // Try to find the real googleId by email (temp ID format: email-TIMESTAMP-email@domain)
-      const emailMatch = resolvedTo.match(/email-\d+-(.+)$/);
+      const emailMatch = resolvedTo.match(/^email-\d+-(.+)$/);
       if (emailMatch) {
-        const realId = emailToGoogleId.get(emailMatch[1]);
+        const realId = emailToGoogleId.get(emailMatch[1].toLowerCase());
         if (realId) resolvedTo = realId;
       }
+    }
+    if (!resolvedTo || resolvedTo === fromId) {
+      console.error('❌ Invalid recipient');
+      return;
+    }
+
+    // Only contacts may receive this user's messages.
+    try {
+      const contacts = await getContactRows(fromId);
+      if (!contacts.some((c) => c.contactId === resolvedTo)) {
+        console.error(`⛔ ${fromId} tried to message non-contact ${resolvedTo}`);
+        return;
+      }
+    } catch (e) {
+      console.error('Error checking contacts:', e.message);
+      return;
     }
 
     const messageId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -208,15 +397,15 @@ io.on('connection', (socket) => {
     const audioData = data.data;
     const totalChunks = Math.ceil(audioData.length / CHUNK_SIZE);
 
-    console.log(`   Saving ${totalChunks} chunk(s) for message ${messageId} (${audioData.length} chars total)`);
+    console.log(`🎤 ${fromId} -> ${resolvedTo} (${audioData.length} chars, ${totalChunks} chunk(s))`);
 
     let allSaved = true;
     for (let i = 0; i < totalChunks; i++) {
       const chunk = audioData.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
       const msgRow = [
         messageId,
-        data.from,
-        data.fromName || '',
+        fromId,
+        fromName,
         resolvedTo,
         i + 1,          // chunk number (1-based)
         totalChunks,    // total chunks for this message
@@ -233,8 +422,9 @@ io.on('connection', (socket) => {
     const recipientEntry = clients.get(resolvedTo);
     if (recipientEntry) {
       io.to(recipientEntry.socketId).emit('audio', {
-        from: data.from,
-        fromName: data.fromName || '',
+        from: fromId,
+        fromName,
+        fromEmail: user.email || '',
         data: data.data,
         timestamp: new Date().toISOString(),
         messageId
@@ -247,82 +437,86 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     console.log('🔌 Disconnected:', socket.id);
-    if (socket.userId) {
-      const entry = clients.get(socket.userId);
-      if (entry?.email) emailToGoogleId.delete(entry.email);
-      clients.delete(socket.userId);
+    const entry = clients.get(user.sub);
+    // Only clear presence if this is still the active socket (multi-tab safe)
+    if (entry?.socketId === socket.id) {
+      clients.delete(user.sub);
+      if (user.email) emailToGoogleId.delete(user.email.toLowerCase());
     }
   });
 });
 
 // ── API Routes ──────────────────────────────────────────────────────────────
 
-// Create or update user — also resolves temp contact IDs to real googleId
-app.post('/api/users', async (req, res) => {
+// Exchange a verified Google ID token for an app session
+app.post('/api/auth/google', async (req, res) => {
   try {
-    const { googleId, name, email, imageUrl } = req.body;
-    if (!googleId) return res.status(400).json({ message: 'googleId is required' });
-
-    let user = await sheetHelper.find('Users', { googleId });
-    if (!user) {
-      await sheetHelper.append('Users', [googleId, name, email, imageUrl, new Date().toISOString()]);
-      console.log(`✅ New user: ${name}`);
-
-      // Fix any contacts that were added by email before this user registered.
-      // They got a temp contactId like "email-TIMESTAMP-their@email.com".
-      // Now we know the real googleId, update all those contact records.
-      try {
-        const allContacts = await sheetHelper.getAll('Contacts');
-        const tempRows = allContacts.filter(c => c.email === email && c.contactId !== googleId);
-        for (const c of tempRows) {
-          await sheetHelper.updateRow('Contacts',
-            { userId: c.userId, contactId: c.contactId },
-            { contactId: googleId }
-          );
-          console.log(`🔗 Resolved temp contact ${c.contactId} -> ${googleId} for user ${c.userId}`);
-        }
-      } catch (e) {
-        console.error('Error resolving temp contacts:', e.message);
-      }
+    const { credential } = req.body || {};
+    if (!credential || typeof credential !== 'string') {
+      return res.status(400).json({ message: 'Missing Google credential' });
     }
 
-    res.json({ googleId, name: user?.name || name, email: user?.email || email, imageUrl: user?.imageUrl || imageUrl });
+    const profile = await verifyGoogleCredential(credential);
+    const user = await upsertUser(profile);
+    const token = issueSessionToken(user);
+
+    console.log(`🔐 Signed in: ${user.email}`);
+    res.json({ token, user });
+  } catch (e) {
+    console.error('Google sign-in failed:', e.message);
+    res.status(401).json({ message: 'Google sign-in could not be verified' });
+  }
+});
+
+// Create or update the signed-in user's profile
+app.post('/api/users', requireAuth, async (req, res) => {
+  try {
+    const user = await upsertUser({
+      googleId: req.user.sub,
+      name: req.user.name,
+      email: req.user.email,
+      imageUrl: req.user.picture,
+    });
+    res.json(user);
   } catch (e) {
     console.error('Error creating user:', e);
     res.status(500).json({ message: e.message });
   }
 });
 
-// Add contact
-app.post('/api/contacts', async (req, res) => {
+// Add contact — owner comes from the session, never from the body
+app.post('/api/contacts', requireAuth, async (req, res) => {
   try {
-    const { userId, contact } = req.body;
-    if (!userId || !contact) return res.status(400).json({ message: 'Missing userId or contact data' });
+    const userId = req.user.sub;
+    const contact = req.body?.contact;
+    const email = String(contact?.email || '').trim().toLowerCase();
 
-    // Try to find the real googleId by email if we have one
-    let resolvedId = contact.googleId;
-    if (!resolvedId || resolvedId.startsWith('temp-') || resolvedId.startsWith('email-')) {
-      const registeredUser = await sheetHelper.find('Users', { email: contact.email });
-      resolvedId = registeredUser ? registeredUser.googleId : `email-${Date.now()}-${contact.email}`;
+    if (!contact || !email) {
+      return res.status(400).json({ message: 'Missing contact email' });
     }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ message: 'Invalid email address' });
+    }
+    if (req.user.email && email === req.user.email.toLowerCase()) {
+      return res.status(400).json({ message: "You can't add yourself" });
+    }
+
+    // Resolve identity from the email rather than trusting client IDs.
+    const registeredUser = await findUserByEmail(email);
+    const resolvedId = registeredUser ? registeredUser.googleId : `email-${Date.now()}-${email}`;
+    const name = registeredUser?.name || contact.name || email.split('@')[0];
+    const imageUrl = registeredUser?.imageUrl ||
+      `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=1a1d23&color=f59e0b`;
 
     const existing = await sheetHelper.find('Contacts', { userId, contactId: resolvedId });
     if (!existing) {
       await sheetHelper.append('Contacts', [
-        userId, resolvedId,
-        contact.name || contact.email.split('@')[0],
-        contact.email,
-        contact.imageUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(contact.name || contact.email.split('@')[0])}&background=1a1d23&color=f59e0b`,
-        new Date().toISOString()
+        userId, resolvedId, name, email, imageUrl, new Date().toISOString()
       ]);
+      invalidateContacts(userId);
     }
 
-    res.json({
-      googleId: resolvedId,
-      name: contact.name || contact.email.split('@')[0],
-      email: contact.email,
-      imageUrl: contact.imageUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(contact.name || contact.email.split('@')[0])}&background=1a1d23&color=f59e0b`
-    });
+    res.json({ googleId: resolvedId, name, email, imageUrl });
   } catch (e) {
     console.error('Error adding contact:', e);
     res.status(500).json({ message: e.message });
@@ -330,9 +524,11 @@ app.post('/api/contacts', async (req, res) => {
 });
 
 // Delete a contact
-app.delete('/api/contacts/:userId/:contactId', async (req, res) => {
+app.delete('/api/contacts/:userId/:contactId', requireAuth, async (req, res) => {
   try {
-    const { userId, contactId } = req.params;
+    const { contactId } = req.params;
+    const userId = req.user.sub;
+    if (!requireSelf(req, res, req.params.userId)) return;
     if (!sheets || !SPREADSHEET_ID) throw new Error('Sheets not configured');
 
     const response = await sheets.spreadsheets.values.get({
@@ -376,6 +572,7 @@ app.delete('/api/contacts/:userId/:contactId', async (req, res) => {
     });
 
     console.log(`✅ Deleted contact ${contactId} for user ${userId}`);
+    invalidateContacts(userId);
     res.json({ success: true });
   } catch (e) {
     console.error('Error deleting contact:', e);
@@ -392,9 +589,10 @@ async function getSheetId(sheetName) {
 }
 
 // Get contacts
-app.get('/api/contacts/:userId', async (req, res) => {
+app.get('/api/contacts/:userId', requireAuth, async (req, res) => {
   try {
-    const rows = await sheetHelper.findAll('Contacts', { userId: req.params.userId });
+    if (!requireSelf(req, res, req.params.userId)) return;
+    const rows = await getContactRows(req.user.sub);
     // Load all users once so we can look up emails for contacts missing them
     const allUsers = await sheetHelper.getAll('Users');
     const userByGoogleId = {};
@@ -432,10 +630,12 @@ app.get('/api/contacts/:userId', async (req, res) => {
   }
 });
 
-// Get message history between two users
-app.get('/api/messages/:userId/:contactId', async (req, res) => {
+// Get message history between the signed-in user and one of their contacts
+app.get('/api/messages/:userId/:contactId', requireAuth, async (req, res) => {
   try {
-    const { userId, contactId } = req.params;
+    if (!requireSelf(req, res, req.params.userId)) return;
+    const userId = req.user.sub;
+    const { contactId } = req.params;
     const all = await sheetHelper.getAll('Messages');
     const rows = all.filter(m =>
       (m.fromId === userId && m.toId === contactId) ||
@@ -487,8 +687,13 @@ app.get('/api/messages/:userId/:contactId', async (req, res) => {
 });
 
 // Initialize Google Sheets (create headers if sheets are empty)
-// Call once: POST /api/init
+// Protected: requires the X-Init-Secret header to match INIT_SECRET.
+// Returns 404 when INIT_SECRET is unset so the endpoint stays hidden.
 app.post('/api/init', async (req, res) => {
+  const initSecret = process.env.INIT_SECRET;
+  if (!initSecret || req.headers['x-init-secret'] !== initSecret) {
+    return res.status(404).json({ message: 'Not found' });
+  }
   try {
     if (!sheets || !SPREADSHEET_ID) throw new Error('Sheets not configured');
 
@@ -515,13 +720,29 @@ app.post('/api/init', async (req, res) => {
   }
 });
 
-// Who's online — returns googleIds AND emails so frontend can match temp-ID contacts
-app.get('/api/online', (req, res) => {
-  const onlineUsers = Array.from(clients.keys());
-  const onlineEmails = Array.from(clients.values())
-    .map(e => e.email)
-    .filter(Boolean);
-  res.json({ onlineUsers, onlineEmails });
+// Who's online — limited to the signed-in user and their contacts.
+app.get('/api/online', requireAuth, async (req, res) => {
+  try {
+    const userId = req.user.sub;
+    const contacts = await getContactRows(userId);
+
+    const allowedIds = new Set([userId, ...contacts.map((c) => c.contactId)]);
+    const allowedEmails = new Set(
+      [(req.user.email || ''), ...contacts.map((c) => c.email || '')]
+        .filter(Boolean)
+        .map((email) => email.toLowerCase())
+    );
+
+    const onlineUsers = Array.from(clients.keys()).filter((id) => allowedIds.has(id));
+    const onlineEmails = Array.from(clients.values())
+      .map((entry) => entry.email)
+      .filter(Boolean)
+      .filter((email) => allowedEmails.has(email.toLowerCase()));
+
+    res.json({ onlineUsers, onlineEmails });
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
 });
 
 // Health check
